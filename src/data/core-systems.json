@@ -141,9 +141,35 @@
       "Caching",
       "Redis",
       "TTL",
-      "Cache Invalidation"
+      "Cache Invalidation",
+      "Eviction Policies",
+      "TinyLFU",
+      "Zipf",
+      "Cache Stampede"
     ],
-    "description": "Repeat reads ko fast kaise banayein—and stale data ka risk kaise samjhein.",
+    "description": "Repeat reads ko fast kaise banayein—hit/miss, eviction policies (FIFO, LRU, LFU, TinyLFU), cache sizing, aur stampede protection.",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/the-problem/",
+        "label": "learnsystem.design: Caching and eviction (Topics 1–7)"
+      },
+      {
+        "url": "https://dl.acm.org/doi/10.1145/3149371",
+        "label": "Einziger, Friedman & Manes (2017): TinyLFU"
+      },
+      {
+        "url": "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala",
+        "label": "Nishtala et al. (2013): Scaling Memcache at Facebook"
+      },
+      {
+        "url": "https://www.vldb.org/pvldb/vol8/p886-vattani.pdf",
+        "label": "Vattani et al. (2015): Optimal Probabilistic Cache Stampede Prevention"
+      },
+      {
+        "url": "https://datatracker.ietf.org/doc/html/rfc5861",
+        "label": "RFC 5861: HTTP Cache-Control Extensions for Stale Content"
+      }
+    ],
     "sections": [
       {
         "title": "Repeat request aayi, toh kya?",
@@ -165,14 +191,66 @@
         "title": "Cache kahan ho sakta hai?",
         "body": "- **Browser cache:** images jaise assets user ke device par.\n- **Server-side cache:** Redis jaise shared fast store mein.\n- **CDN cache:** content users ke paas maujood edge servers par.\n\nHar layer ka freshness rule alag ho sakta hai. Isliye price, stock ya permission jaise data ke liye cache se mili value ko final authority mat samjho.",
         "origin": "Your content"
+      },
+      {
+        "title": "Chhoti cache kaam kaise karti hai? (Zipf aur skewed popularity)",
+        "body": "Socho database mein 1,000 keys hain, aur cache sirf 50 keys rakh sakti hai (yaani sirf 1/20th data). Agar har key par barabar requests aayein (**uniform traffic**), toh koi bhi cache policy sirf 50 / 1000 = **5%** hit rate degi.\n\nReal traffic uniform nahi hota. Kuch hot keys ko bahut zyada requests aati hain, aur baaki zyada tar keys rarely touch hoti hain. Is skewed pattern ko aksar **Zipf distribution** se model karte hain: rank `k` wali key ki request probability lagbhag `1 / k^s` ke proportional hoti hai. Yahan `s` **skew** hai (`s = 0` matlab uniform; jitna bada `s`, utna zyada traffic kuch top keys par concentrate hota hai).\n\n`learnsystem.design` lab mein 50-key cache aur 1,000-key keyspace par:\n- **Uniform (`s = 0`):** hit rate = **5%** (exact `50 / 1000`).\n- **Zipf skew `1.0` + LRU:** hit rate = **46%**.\n\nChhoti cache ke kaam karne ke peeche do decisions hote hain jab miss aaye aur cache full ho:\n1. **Eviction policy:** andar rakhi keys mein se kaunsi key bahar niklegi?\n2. **Admission policy:** kya nayi missed key ko cache mein entry milni bhi chahiye?",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Eviction policies: FIFO, LRU, LFU aur TinyLFU (+ SLRU)",
+        "body": "Teen-slot cache par ek chhota sequence dekho: `1, 2, 3, 1, 4, 1, 5, 2, 1, 6, 1, 2`.\n\n- **FIFO (First-In, First-Out):** Jo sabse pehle insert hui, wahi niklegi—hit aane par position nahi badalti. Is trace mein `1` baar-baar hit hone ke bawajood step 5 aur step 10 par evict ho jaata hai. Total hits: **3 / 12**.\n- **LRU (Least Recently Used):** Har hit key ko safe (most recent) end par le jaata hai. Step 5 par `2` aur step 7 par `3` nikalta hai, par `1` safe rehta hai. Total hits: **5 / 12**. Weakness: ek lamba scan (bahut saari one-time keys padhna) saari popular keys ko bahar dhakel sakta hai.\n- **LFU (Least Frequently Used):** Hits count karta hai aur sabse kam count wali key evict karta hai. Jab popularity stable ho toh yeh recency se better signal deta hai. Weakness: purani hot keys ka count high rehta hai—workload badle toh woh stuck rehti hain aur nayi keys low count par turant evict ho jaati hain.\n- **TinyLFU + SLRU (Segmented LRU):** Yeh admission aur eviction ko alag karta hai. Ek chhota fixed-size **Count-Min Sketch** har key (cache mein ho ya na ho) ki estimated frequency rakhta hai aur counters ko periodically **halve** karta rehta hai taaki purani popularity decay ho sake. Miss par full cache mein nayi key tabhi admit hoti hai jab uski estimated frequency eviction victim se zyada ho. Andar keys **SLRU** mein rehti hain: naye entries **probationary** segment mein aate hain aur second hit par **protected** segment mein jaate hain, jisse one-off keys proven hot keys ko bahar nahi kar paatin.\n\n```mermaid\nflowchart LR\n  M[Missed key K] --> A{\"TinyLFU: freq K beats victim?\"}\n  A -->|No| R[\"Reject admission, serve from DB\"]\n  A -->|Yes| P[Admit to SLRU Probationary]\n  P -->|Second hit| PR[Promote to SLRU Protected]\n```\n\n**Bookkeeping cost:** FIFO ko sirf queue chahiye; LRU ko queue + har hit par reorder; LFU ko counters + minimum dhoondhne ka structure; TinyLFU ko queues ke saath Count-Min Sketch. Zyada bookkeeping better hit rate khareedti hai.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Jab popular keys badal jaayein: workload shift aur LFU trap",
+        "body": "Static benchmark par ek policy achi lag sakti hai, lekin real apps mein launches ya trends ke saath hot keys badalti hain. `learnsystem.design` simulator ke fixed-seed runs (50-key cache, 1,000 keys, Zipf skew `1.0`) yeh farq saaf dikhate hain:\n\n**1. Stable workload (15,000 requests, koi shift nahi):**\n\n| Policy | Overall hit rate |\n|---|---|\n| FIFO | 41% |\n| LRU | 46% |\n| LFU | 57% |\n| TinyLFU + SLRU | 57% |\n\n**2. Workload shift (request 8,000 par hot keys aur cold keys swap):**\n\n| Policy | Shift se theek pehle | 2,000 requests baad |\n|---|---|---|\n| LRU | 48% | 54% |\n| Plain LFU (no aging) | 58% | **19%** |\n| TinyLFU + SLRU | 60% | **65%** |\n\n**Plain LFU 19% par kyun atak jaata hai?** Evict hone par key apna count kho deti hai. Nayi popular key count `1` se shuru hoti hai, isliye agle misses usse dobara nikaal dete hain isse pehle ki woh purani dead keys ke high counts ko beat kar paaye. **TinyLFU** recover kar leta hai kyunki uske sketch counters regularly halve hote hain.\n\n**Do aur failure modes:**\n- **Hot set cache se bada ho:** toh koi bhi policy bahut misses karegi; policy tuning zyada madad nahi karegi.\n- **Scan pollution:** ek batch job agar hazaaron cold keys ek baar padh le toh plain LRU saaf ho jaati hai; admission + SLRU isse bachati hai. Hamesha apni real traffic trace par measure karo.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Cache kitni badi honi chahiye? (Sizing aur diminishing returns)",
+        "body": "Policy compare karne se pehle sawaal aata hai: cache size `C` kitna rakhein? Zipf skew `1.0` par ideal **oracle cache** (jo pehle se top `C` popular keys jaanti hai) ki hit rate harmonic sum `H(C) / H(N)` hoti hai.\n\nFor `C = 50`, `N = 1000`: `H(50) ≈ 4.50` aur `H(1000) ≈ 7.49`, yaani theoretical ceiling `4.50 / 7.49 ≈ 60%`. Lab mein TinyLFU (`57%`) is ceiling ke kareeb pahunchta hai, jabki FIFO (`41%`, yaani `59%` miss) perfect cache ke `40%` miss ke mukable lagbhag `59 / 40 ≈ 1.5x` database traffic bhejta hai.\n\n**Har doubling kya khareedti hai? (Skew `1.0`, `N = 1000`):**\n\n| Cache keys | Ceiling hit rate | Miss rate (DB load) |\n|---|---|---|\n| 10 | 39% | 61% |\n| 25 | 51% | 49% |\n| 50 | 60% | 40% |\n| 100 | 69% | 31% |\n| 200 | 79% | 21% |\n| 500 | 91% | 9% |\n\nHar doubling sirf ~9–10 percentage points add karti hai (`log C` jaisi growth), jabki memory double lagti hai. **Miss rate** dekho kyunki database ko misses milte hain: 50 se 100 keys jaane par DB traffic `40%` se `31%` par girta hai (lagbhag 1/4th reduction).\n\n**Skew size se zyada ceiling hilata hai (`C = 50`, `N = 1000`):**\n\n| Zipf skew | Ceiling hit rate |\n|---|---|\n| 0.5 | 21% |\n| 0.8 | 42% |\n| 1.0 | 60% |\n| 1.4 | 88% |\n\nReal trace se skew measure kiye bina cache size guess karna sabse badi galti hai. Saath hi, real objects alag-alag byte size ke hote hain—bade objects par hit zyada bandwidth bachata hai, par zyada RAM bhi leta hai (**object hit rate vs byte hit rate**).",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Hot key expire ho toh: Cache Stampede aur uske 5 fixes",
+        "body": "Eviction ke alawa keys **TTL expiry** se bhi nikalti hain—aur ek hot key ka expire hona healthy system ko down kar sakta hai.\n\n**Stampede ki math:** Maan lo ek product page **20,000 RPS** par read hota hai, TTL **60 seconds** hai, aur DB recompute mein **200 ms (0.2s)** lagte hain. Jaise hi key expire hogi, jab tak pehla recompute complete nahi hota:\n\n```text\n20,000 requests/sec × 0.2 sec = 4,000 identical DB queries ek saath\n```\n\nAgar 4,000 queries se DB slow ho kar `1 second` lene lage, toh us 1 second mein `20,000` aur misses fire ho jayengi. Slowdown se window badhti hai aur load aur badhta hai—yahi **feedback loop** outage banata hai. Cold restart ya deploy ke baad empty cache par bhi bilkul yahi hota hai.\n\n```mermaid\nflowchart TD\n  E[\"Hot key TTL = 0\"] --> M[\"20k RPS misses\"]\n  M -->|No guard| S[\"4,000+ DB queries -> slowdown loop\"]\n  M -->|Coalescing or Lease| L[\"1 query per server or 1 lease\"]\n  M -->|Stale-while-revalidate| G[\"Serve stale fast + refresh async\"]\n```\n\n**5 fixes (cheapest se sabse careful tak):**\n1. **Request coalescing (in-process):** Har app server in-flight recomputes ki table rakhe; pehli request DB hit kare, baaki wait karein. 40 app servers par 4,000 queries ghat kar **~40** reh jaati hain.\n2. **Cache lease:** Cache ek client ko refill token (**lease**) de aur baaki sab ko thoda wait karke retry karne bole. Isse DB queries poore cluster mein **1** tak aa jaati hain (Facebook Memcache leases isi liye add kiye gaye the, saath hi token rate-limit ke saath).\n3. **Serve stale while refreshing:** Expiry ke baad grace period tak purani value rakho—pehla reader background mein refresh kare aur baaki ko turant old value mile (HTTP `stale-while-revalidate`, RFC 5861). Bounded staleness ke badle latency cliff khatam.\n4. **TTL jitter:** Agar deploy par 10,000 keys ek hi second mein 60s TTL se fill hon, toh 60s baad sab saath expire hongi. Random `54–66s` TTL rakhne se expiry **12 seconds** mein spread ho jaati hai.\n5. **Probabilistic early refresh (XFetch):** Har reader independent check karta hai: `now − δ × β × ln(rand) ≥ expiry` (Vattani et al., 2015), jahan `δ` recompute time, `β ≈ 1`, aur `rand ∈ (0, 1]`. Expiry ke paas aate hi koi ek reader pehle hi refresh kar deta hai, bina kisi distributed coordination ke.\n\nAakhiri safety net: **per-key aur per-DB concurrent query cap** lagao—taaki bad day par pages slow hon, database dead na ho.",
+        "origin": "Source conversation",
+        "animation": "cache-stampede"
+      }
+    ],
+    "deepDive": [
+      {
+        "title": "3-slot trace: FIFO vs LRU har step par alag kya evict karte hain?",
+        "body": "Sequence: `1, 2, 3, 1, 4, 1, 5, 2, 1, 6, 1, 2` (cache size = 3).\n\n| Step | Request | FIFO (oldest → newest) | FIFO result | LRU (LRU → MRU) | LRU result |\n|---|---|---|---|---|---|\n| 1 | `1` | `[1]` | Miss | `[1]` | Miss |\n| 2 | `2` | `[1, 2]` | Miss | `[1, 2]` | Miss |\n| 3 | `3` | `[1, 2, 3]` | Miss | `[1, 2, 3]` | Miss |\n| 4 | `1` | `[1, 2, 3]` | **Hit (1)** | `[2, 3, 1]` | **Hit (1)** |\n| 5 | `4` | `[2, 3, 4]` (evict `1`) | Miss | `[3, 1, 4]` (evict `2`) | Miss |\n| 6 | `1` | `[3, 4, 1]` (evict `2`) | Miss! | `[3, 4, 1]` | **Hit (2)** |\n| 7 | `5` | `[4, 1, 5]` (evict `3`) | Miss | `[4, 1, 5]` (evict `3`) | Miss |\n| 8 | `2` | `[1, 5, 2]` (evict `4`) | Miss | `[1, 5, 2]` (evict `4`) | Miss |\n| 9 | `1` | `[1, 5, 2]` | **Hit (2)** | `[5, 2, 1]` | **Hit (3)** |\n| 10 | `6` | `[5, 2, 6]` (evict `1`) | Miss | `[2, 1, 6]` (evict `5`) | Miss |\n| 11 | `1` | `[2, 6, 1]` (evict `5`) | Miss! | `[2, 6, 1]` | **Hit (4)** |\n| 12 | `2` | `[2, 6, 1]` | **Hit (3)** | `[6, 1, 2]` | **Hit (5)** |\n\nNotice karo ki FIFO ne sabse popular key `1` ko step 5 aur step 10 par do baar nikaal diya kyunki hit par `1` ki queue position refresh nahi hui.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Count-Min Sketch bina har key ka exact counter rakhe frequency kaise track karta hai?",
+        "body": "Agar keyspace mein 10 crore keys hon aur cache sirf 1 lakh keys rakhti ho, toh har non-resident key ka exact counter rakhne mein memory keyspace ke size jitni badh jayegi.\n\n**Count-Min Sketch** ek chhota fixed-size 2D table hota hai (`d` rows, `w` columns) jismein multiple hash functions se key ko har row ke ek bucket mein map kiya jaata hai. Key aane par uske buckets increment hote hain, aur frequency read karte waqt sabhi mapped buckets ka **minimum** liya jaata hai.\n\nHash collision ke kaaran estimate thoda **zyada (overestimate)** ho sakta hai, par kabhi **kam (underestimate)** nahi hota. TinyLFU isi fixed-memory upper bound aur periodic counter halving (aging) par bharosa karke admission decide karta hai.",
+        "origin": "Supplementary explanation"
+      },
+      {
+        "title": "XFetch formula (now − δ × β × ln(rand) ≥ expiry) intuition se kaise kaam karta hai?",
+        "body": "`rand` `(0, 1]` ke beech random number hai, isliye `ln(rand)` hamesha negative (ya 0) hota hai. `− δ × β × ln(rand)` ek positive random lead-time deta hai jo recompute duration `δ` ke scale par hota hai.\n\n- Jab `expiry` bahut door hai, toh `now + lead_time ≥ expiry` sirf tabhi true hoga jab `rand` bahut chhota ho (rare).\n- Jaise-jaise `now` `expiry` ke paas aata hai, probability badhti jaati hai.\n- Kyunki hot key par har second hazaaron readers check karte hain, koi na koi ek reader expiry se thoda pehle trigger ho kar cache refresh kar deta hai—aur baaki readers ko miss dekhna hi nahi padta.",
+        "origin": "Supplementary explanation"
       }
     ],
     "takeaways": [
-      "Cache fast temporary copy hai; database aksar original source of truth rehta hai.",
-      "Cache miss ke baad source check karo; miss ka matlab record missing nahi.",
-      "TTL aur invalidation stale copy ko limit karte hain, lekin har use case ka freshness rule alag hota hai."
+      "Chhoti cache sirf skewed popularity (Zipf) par pay off karti hai; uniform traffic par hit rate sirf cache_size / keyspace rehti hai.",
+      "FIFO hits ignore karta hai, LRU recency se fast adapt karta hai par scans se vulnerable hai, aur plain LFU workload shift par purani high counts ki wajah se stuck ho jaata hai.",
+      "TinyLFU + SLRU aging Count-Min Sketch aur probationary/protected segments se recency aur frequency dono ka balance deta hai.",
+      "Cache size double karne se hits sirf ~log(C) pace se badhte hain; real traffic trace se skew aur miss rate dekh kar sizing karo.",
+      "Hot key expiry par stampede se bachne ke liye request coalescing, cache leases, stale-while-revalidate, TTL jitter, ya probabilistic early refresh aur DB concurrency caps use karo."
     ],
-    "related": []
+    "related": [
+      "cache-zipf-skew",
+      "cache-fifo-eviction",
+      "cache-lfu-workload-shift",
+      "cache-tinylfu-admission",
+      "cache-zipf-ceiling",
+      "cache-stampede-coalescing"
+    ]
   },
   {
     "id": "core-content-delivery-networks",
@@ -1859,6 +1937,267 @@
     ],
     "takeaways": [
       "PostgreSQL ts_rank ko BM25 mat call karo; built-in ranking functions different hain."
+    ],
+    "related": []
+  },
+  {
+    "id": "cache-zipf-skew",
+    "slug": "cache-zipf-skew",
+    "title": "Same cache size, same keyspace—agar Zipf skew 0.2 se 1.4 badha dein toh hit rate par kya asar padega?",
+    "topic": "Caching",
+    "category": "Core Systems",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/the-problem/",
+        "label": "learnsystem.design: Why a small cache works at all"
+      }
+    ],
+    "difficulty": "Beginner",
+    "type": "Interview",
+    "tags": [
+      "Caching",
+      "Zipf",
+      "Hit Rate"
+    ],
+    "description": "Popularity skew badhne par chhoti cache zyada traffic kaise capture karti hai.",
+    "sections": [
+      {
+        "title": "Seedha jawaab",
+        "body": "Hit rate **badhega**. Higher skew ka matlab hai kuch top keys total requests ka bahut bada hissa le rahi hain, isliye chhoti cache unhe hold karke zyada requests answer kar paati hai.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Numbers se samjho",
+        "body": "50 keys ki cache aur 1,000 total keys par: agar traffic uniform (`skew = 0`) ho toh hit rate sirf `50 / 1000 = 5%` rehti hai. Zipf skew `1.0` par LRU cache `46%` hit deti hai, aur `skew = 1.4` par theoretical ceiling `88%` tak pahunch jaati hai.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Interview mein aise bolo",
+        "body": "“Small cache sirf tab kaam karti hai jab traffic skewed ho. Zipf skew badhne par top keys par traffic concentrate hota hai, isliye same RAM size ke saath hit rate kaafi upar chala jaata hai.”",
+        "origin": "Supplementary explanation"
+      }
+    ],
+    "takeaways": [
+      "Uniform traffic par hit rate sirf cache_size / keyspace hoti hai.",
+      "Zyada skew = chhoti cache se zyada DB load savings."
+    ],
+    "related": []
+  },
+  {
+    "id": "cache-fifo-eviction",
+    "slug": "cache-fifo-eviction",
+    "title": "Kaunsi eviction policy ek frequently read hot item ko bhi nikaal sakti hai sirf isliye kyunki woh pehle insert hua tha?",
+    "topic": "Caching",
+    "category": "Core Systems",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/check/",
+        "label": "learnsystem.design: Check the eviction rules"
+      }
+    ],
+    "difficulty": "Beginner",
+    "type": "Interview",
+    "tags": [
+      "Caching",
+      "FIFO",
+      "Eviction Policies"
+    ],
+    "description": "FIFO hit events par order update kyun nahi karta aur iska nuksaan kya hai.",
+    "sections": [
+      {
+        "title": "Seedha jawaab",
+        "body": "**FIFO (First-In, First-Out).** FIFO sirf insertion order track karta hai; cache hit hone par key ki position refresh nahi hoti.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Concrete trace",
+        "body": "3-slot cache par `1, 2, 3, 1, 4` sequence mein key `1` step 4 par hit hoti hai, phir bhi step 5 par `4` aate hi FIFO key `1` ko evict kar deta hai kyunki woh sabse pehle insert hui thi.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Interview mein aise bolo",
+        "body": "“FIFO implement karna cheap hai kyunki hit par queue reorder nahi karna padta, lekin iska downside yeh hai ki sabse purani inserted hot key bhi evict ho jaati hai bhale hi woh abhi-abhi read hui ho.”",
+        "origin": "Supplementary explanation"
+      }
+    ],
+    "takeaways": [
+      "FIFO insertion time dekhta hai, access/hit history nahi.",
+      "LRU hit par key ko safe end par move karke is problem se bachta hai."
+    ],
+    "related": []
+  },
+  {
+    "id": "cache-lfu-workload-shift",
+    "slug": "cache-lfu-workload-shift",
+    "title": "Product launch ke baad naye items overnight popular ho gaye—kaunsi cache policy sabse zyada degrade hogi aur stuck rahegi?",
+    "topic": "Caching",
+    "category": "Core Systems",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/where-it-breaks/",
+        "label": "learnsystem.design: Why plain LFU stays stuck after a shift"
+      }
+    ],
+    "difficulty": "Intermediate",
+    "type": "Interview",
+    "tags": [
+      "Caching",
+      "LFU",
+      "TinyLFU",
+      "Workload Shift"
+    ],
+    "description": "Plain LFU without aging workload shift ke baad kyun atak jaata hai.",
+    "sections": [
+      {
+        "title": "Seedha jawaab",
+        "body": "**Plain LFU with no aging.** Workload shift ke baad yeh sabse zyada girta hai aur stuck rehta hai.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Stuck kyun hota hai?",
+        "body": "Purani popular keys ke paas bahut high hit counts jama ho chuke hote hain. Nayi hot keys count `1` se aati hain, aur jab evicted key apna count kho deti hai, toh agle misses usse dobara bahar kar dete hain.\n\nSimulator mein request 8,000 par hot keys shift hone ke 2,000 requests baad: **LRU** `48% → 54%` recover karta hai, **TinyLFU + SLRU** `60% → 65%` pahunchta hai, lekin **plain LFU** `58% → 19%` par atak jaata hai.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Interview mein aise bolo",
+        "body": "“Plain LFU without aging tabhi achha hai jab past future ko predict kare. Sudden workload shift par purani cold keys high count ke saath cache block karti hain—isliye real systems aging ya TinyLFU ka counter-halving use karte hain.”",
+        "origin": "Supplementary explanation"
+      }
+    ],
+    "takeaways": [
+      "Plain LFU counts accumulate karta hai; bina decay ke purani keys cache gher leti hain.",
+      "TinyLFU periodic counter halving se naye trends ko purane counts overtake karne deta hai."
+    ],
+    "related": []
+  },
+  {
+    "id": "cache-tinylfu-admission",
+    "slug": "cache-tinylfu-admission",
+    "title": "Full cache mein miss aane par TinyLFU ka admission rule kya karta hai?",
+    "topic": "Caching",
+    "category": "Core Systems",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/how-it-works/",
+        "label": "learnsystem.design: FIFO, LRU, LFU, and TinyLFU"
+      }
+    ],
+    "difficulty": "Intermediate",
+    "type": "Interview",
+    "tags": [
+      "Caching",
+      "TinyLFU",
+      "SLRU",
+      "Admission Policy"
+    ],
+    "description": "TinyLFU Count-Min Sketch aur SLRU ke saath one-hit wonders ko cache pollute karne se kaise rokta hai.",
+    "sections": [
+      {
+        "title": "Seedha jawaab",
+        "body": "Full cache mein miss par TinyLFU nayi key ko **sirf tab admit karta hai** jab uski estimated frequency us key se zyada ho jo evict hone wali hai.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Yeh kaise kaam karta hai?",
+        "body": "TinyLFU sabhi keys (resident ya non-resident) ki approximate frequency ek fixed-memory **Count-Min Sketch** mein track karta hai aur counters ko periodically halve karta hai. Resident keys **Segmented LRU (SLRU)** mein rehti hain: nayi admitted key **probationary** segment mein jaati hai aur second hit par **protected** segment mein promote hoti hai. Isse ek-baar padhi gayi cold keys ya batch scan cache ko flush nahi kar paate.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Interview mein aise bolo",
+        "body": "“LRU har miss ko bina pooche andar le aata hai, jisse one-off scan hot keys ko evict kar deta hai. TinyLFU ek admission gate lagata hai—Count-Min Sketch se check karta hai ki newcomer victim se zyada popular hai ya nahi—aur aging se stale counts decay hote rehte hain.”",
+        "origin": "Supplementary explanation"
+      }
+    ],
+    "takeaways": [
+      "Eviction decide karta hai kaun bahar jayega; admission decide karta hai kaun andar aayega.",
+      "Count-Min Sketch + aging + SLRU scan resistance aur shift adaptability dono dete hain."
+    ],
+    "related": []
+  },
+  {
+    "id": "cache-zipf-ceiling",
+    "slug": "cache-zipf-ceiling",
+    "title": "50 keys ki cache, 1000 total keys, Zipf skew 1.0—ideal oracle cache kitni hit rate paa sakti hai, aur double karne se kya milta hai?",
+    "topic": "Caching",
+    "category": "Core Systems",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/sizing-the-cache/",
+        "label": "learnsystem.design: How big a cache do you need"
+      }
+    ],
+    "difficulty": "Intermediate",
+    "type": "Interview",
+    "tags": [
+      "Caching",
+      "Capacity Estimation",
+      "Zipf"
+    ],
+    "description": "Harmonic ceiling aur cache doubling ke diminishing returns.",
+    "sections": [
+      {
+        "title": "Seedha jawaab",
+        "body": "Ideal oracle cache lagbhag **60%** hit rate paa sakti hai (`H(50) / H(1000) ≈ 4.50 / 7.49 ≈ 60%`).",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Doubling ka diminishing return",
+        "body": "Skew `1.0` par cache size double karne par har baar sirf ~9–10 percentage points hit rate badhti hai (`10 → 39%`, `25 → 51%`, `50 → 60%`, `100 → 69%`, `200 → 79%`, `500 → 91%`), jabki memory double lagti hai. Lekin **miss rate** par dhyaan do kyunki DB misses dekhta hai: `50 → 100` keys karne se miss rate `40%` se `31%` par girta hai—lagbhag **1/4th kam DB traffic**.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Interview mein aise bolo",
+        "body": "“Zipf traffic mein cache size double karne se hits logarithmic rate se badhte hain, linear nahi. Isliye main hit rate se zyada miss-rate reduction aur object byte size dekh kar RAM justify karunga, aur real traffic trace se skew zaroor measure karunga.”",
+        "origin": "Supplementary explanation"
+      }
+    ],
+    "takeaways": [
+      "Hit rate ceiling harmonic sum H(C)/H(N) se aati hai; doubling log(C) gain deti hai.",
+      "DB load ke liye miss rate aur real trace ka skew sabse zaroori metrics hain."
+    ],
+    "related": []
+  },
+  {
+    "id": "cache-stampede-coalescing",
+    "slug": "cache-stampede-coalescing",
+    "title": "Ek hot key expire hui aur 40 app servers sirf apne process ke andar misses coalesce kar rahe hain (bina shared lease ke). DB par lagbhag kitni queries jayengi?",
+    "topic": "Caching",
+    "category": "Core Systems",
+    "sources": [
+      {
+        "url": "https://learnsystem.design/learn/scaling-a-service/caching/stampedes-and-expiry/",
+        "label": "learnsystem.design: When a hot key expires"
+      }
+    ],
+    "difficulty": "Intermediate",
+    "type": "Interview",
+    "tags": [
+      "Caching",
+      "Cache Stampede",
+      "Singleflight",
+      "Leases"
+    ],
+    "description": "In-process request coalescing aur distributed cache lease ka difference.",
+    "sections": [
+      {
+        "title": "Seedha jawaab",
+        "body": "Lagbhag **40 queries**—har application server se ek.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Why 40, not 1 or 4,000?",
+        "body": "20,000 RPS aur 200 ms recompute par bina kisi guard ke `20,000 × 0.2 = 4,000` queries DB par jaati hain. In-process coalescing (singleflight) ek server ke andar ki saari duplicate misses ko 1 DB call mein merge kar deta hai—lekin 40 servers ko ek-doosre ke in-flight calls ka pata nahi hota, isliye har server apni 1 query chalata hai (~40 total).\n\nPoore cluster mein queries **1** tak laane ke liye shared **cache lease**, **stale-while-revalidate** (RFC 5861), **TTL jitter**, ya **XFetch** early refresh use karte hain—aur safety ke liye DB concurrency cap bhi rakhte hain.",
+        "origin": "Source conversation"
+      },
+      {
+        "title": "Interview mein aise bolo",
+        "body": "“Singleflight per-process duplicate misses rokta hai, toh N servers par ~N queries phir bhi DB par jayengi. Agar recompute heavy hai aur N bada hai, toh main shared cache lease, stale-while-revalidate, ya probabilistic early refresh ke saath DB concurrency cap lagaunga.”",
+        "origin": "Supplementary explanation"
+      }
+    ],
+    "takeaways": [
+      "Per-process coalescing 4,000 queries ko server count (~40) tak laata hai; shared lease 1 tak.",
+      "TTL jitter synchronized expiries spread karta hai; DB query caps overload cascade rokte hain."
     ],
     "related": []
   }
